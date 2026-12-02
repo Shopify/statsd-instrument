@@ -42,27 +42,36 @@ The following environment variables are supported:
   overridden in a metric method call.
 - `STATSD_DEFAULT_TAGS`: A comma-separated list of tags to apply to all metrics.
   (Note: tags are not supported by all implementations.)
-- `STATSD_BUFFER_CAPACITY`: (default: `5000`) The maximum amount of events that
-  may be buffered before emitting threads will start to block. Increasing this
-  value may help for application generating spikes of events. However if the
-  application emit events faster than they can be sent, increasing it won't help.
-  If set to `0`, batching will be disabled, and events will be sent in individual
-  UDP packets, which is much slower.
+- `STATSD_BUFFER_CAPACITY`: (default: `5000`) The maximum number of metric lines
+  buffered for batching. When the queue is full, UDP falls back to sending on
+  the emitting thread; Unix domain sockets (UDS) drop the new line instead.
+  Increasing capacity can absorb short bursts, but not sustained overload.
+  Set it to `0` to disable batching and send each line in its own datagram.
 - `STATSD_FLUSH_INTERVAL`: (default: `1`) Deprecated. Setting this to `0` is
   equivalent to setting `STATSD_BUFFER_CAPACITY` to `0`.
 - `STATSD_MAX_PACKET_SIZE`: (default: `1472`) The maximum size of UDP packets.
   If your network is properly configured to handle larger packets you may try
   to increase this value for better performance, but most network can't handle
   larger packets.
-- `STATSD_BATCH_STATISTICS_INTERVAL`: (default: "0") If non-zero, the `BatchedUDPSink`
-  will track and emit statistics on this interval to the default sink for your environment.
-  The current tracked statistics are:
+- `STATSD_BATCH_STATISTICS_INTERVAL`: (default: `0`) If non-zero, `BatchedSink`
+  reports statistics through the default StatsD client while dispatching batches.
+  The metric prefix is `statsd_instrument.batched_udp_sink` or
+  `statsd_instrument.batched_uds_sink`, depending on the transport:
 
-  - `statsd_instrument.batched_udp_sink.batched_sends`: The number of batches sent, of any size.
-  - `statsd_instrument.batched_udp_sink.synchronous_sends`: The number of times the batched udp sender needed to send a statsd line synchronously, due to the buffer being full.
-  - `statsd_instrument.batched_udp_sink.avg_buffer_length`: The average buffer length, measured at the beginning of each batch.
-  - `statsd_instrument.batched_udp_sink.avg_batched_packet_size`: The average per-batch byte size of the packet sent to the underlying UDPSink.
-  - `statsd_instrument.batched_udp_sink.avg_batch_length`: The average number of statsd lines per batch.
+  - `batched_sends`: The number of batches passed to the sink.
+  - `synchronous_sends`: Metric lines sent inline by the UDP fallback. Always zero for UDS; monitor `queue_drops` instead.
+  - `queue_drops` (UDS only): Metric lines discarded before batch assembly since the last report. Includes lines refused when the dispatcher has shut down.
+  - `avg_buffer_length`: Average queue length at the beginning of a batch.
+  - `avg_batched_packet_size`: Average datagram size in bytes.
+  - `avg_batch_length`: Average number of metric lines per batch.
+
+  The exported statistics use StatsD, so they can also be lost under pressure.
+  For out-of-band monitoring, read the process-local cumulative counters on the client:
+
+  - `client.sink.queue_drops` (batched UDS): Metric **lines** discarded before packet assembly.
+  - `client.sink.connection.socket_drops` (batched or unbatched UDS): **Datagrams** dropped because the socket could not accept them immediately. This counter is not exported by the batch statistics interval.
+
+  These counters start at zero in forked children and are best effort in signal traps.
 
 
 ### Experimental aggregation feature

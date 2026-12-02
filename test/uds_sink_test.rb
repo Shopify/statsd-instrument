@@ -2,6 +2,7 @@
 
 require "open3"
 require "test_helper"
+require "timeout"
 
 module UdsTestHelper
   MAX_READ_BYTES = 64 * 1024
@@ -90,6 +91,30 @@ class UdsSinkTest < Minitest::Test
     assert_equal("test.metric:42|c|@0.5".b, datagrams.first)
   end
 
+  def test_socket_pressure_drops_without_reconnecting_and_recovers
+    connection = sink.connection
+    socket = connection.send(:socket)
+    socket.expects(:sendmsg_nonblock).returns(:wait_writable).then.raises(Errno::ENOBUFS).twice
+    sink << "full:1|c"
+    sink << "full:2|c"
+
+    assert_equal(2, connection.socket_drops)
+    assert_same(socket, connection.send(:socket))
+    socket.unstub(:sendmsg_nonblock)
+    sink << "healthy:1|c"
+    assert_equal(["healthy:1|c"], read_datagrams(1))
+  end
+
+  def test_socket_setup_enobufs_is_retried_without_counting_a_drop
+    socket = Socket.new(Socket::AF_UNIX, Socket::SOCK_DGRAM)
+    Socket.expects(:new).with(Socket::AF_UNIX, Socket::SOCK_DGRAM).raises(Errno::ENOBUFS).then.returns(socket).twice
+
+    sink << "retried:1|c"
+
+    assert_equal(["retried:1|c"], read_datagrams(1))
+    assert_equal(0, sink.connection.socket_drops)
+  end
+
   def test_flush_with_empty_batch
     sink.flush
     datagrams = read_datagrams(1, timeout: 0.1)
@@ -160,6 +185,77 @@ class BatchedUdsSinkTest < Minitest::Test
     assert_equal(["pending_aggregate:2|c"], read_datagrams(1, timeout: 0.1))
   end
 
+  def test_full_queue_drops_instead_of_sending_on_the_caller
+    batched = build_sink(@socket_path, buffer_capacity: 1, statistics_interval: 60)
+    connection = batched.connection
+    entered = Queue.new
+    release = Queue.new
+    original_send = connection.method(:send_datagram)
+    caller = Thread.current
+    test = self
+    connection.define_singleton_method(:send_datagram) do |message|
+      test.flunk("overflow must not send on the caller") if Thread.current == caller
+      if message == "first:1|c"
+        entered << true
+        release.pop
+      end
+      original_send.call(message)
+    end
+
+    begin
+      batched << "first:1|c"
+      Timeout.timeout(5) { entered.pop }
+      batched << "queued:1|c"
+      batched << "dropped:1|c"
+      assert_equal(1, batched.queue_drops)
+    ensure
+      release << true
+    end
+    assert_equal(["first:1|c", "queued:1|c"], read_datagrams(2))
+
+    statistics = batched.instance_variable_get(:@dispatcher).instance_variable_get(:@statistics)
+    datagrams = StatsD.singleton_client.capture do
+      2.times { statistics.maybe_flush!(force: true) }
+    end
+    assert_equal([1, 0], statistic_values(datagrams, "queue_drops"))
+    assert_equal([0, 0], statistic_values(datagrams, "synchronous_sends"))
+    assert_equal(1, batched.queue_drops)
+  end
+
+  def test_drop_counters_are_process_local_after_fork
+    skip("fork unavailable") unless Process.respond_to?(:fork)
+
+    batched = build_sink(@socket_path, statistics_interval: 60)
+    dispatcher = batched.instance_variable_get(:@dispatcher)
+    statistics = dispatcher.instance_variable_get(:@statistics)
+    connection = batched.connection
+    2.times do
+      dispatcher.send(:record_queue_drop)
+      connection.send(:record_socket_drop)
+    end
+    StatsD.singleton_client.capture { statistics.maybe_flush!(force: true) }
+
+    IO.pipe do |reader, writer|
+      pid = Process.fork do
+        reader.close
+        before = [batched.queue_drops, connection.socket_drops]
+        batched << "child:1|c" # restart the dispatcher and clear inherited drops
+        dispatcher.send(:record_queue_drop)
+        connection.send(:record_socket_drop)
+        reports = StatsD.singleton_client.capture { statistics.maybe_flush!(force: true) }
+        Marshal.dump([before, batched.queue_drops, connection.socket_drops, statistic_values(reports, "queue_drops")], writer)
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      assert_equal([[0, 0], 1, 1, [1]], Timeout.timeout(5) { Marshal.load(reader) })
+      assert_predicate(Process.wait2(pid).last, :success?)
+    end
+
+    assert_equal(2, batched.queue_drops)
+    assert_equal(2, connection.socket_drops)
+  end
+
   def test_flush
     buffer_size = 50
     sink = build_sink(@socket_path, buffer_capacity: buffer_size)
@@ -184,7 +280,8 @@ class BatchedUdsSinkTest < Minitest::Test
     assert(datagrams.any? { |d| d.name.start_with?("statsd_instrument.batched_uds_sink.avg_batched_packet_size") })
     assert(datagrams.any? { |d| d.name.start_with?("statsd_instrument.batched_uds_sink.avg_buffer_length") })
     assert(datagrams.any? { |d| d.name.start_with?("statsd_instrument.batched_uds_sink.batched_sends") })
-    assert(datagrams.any? { |d| d.name.start_with?("statsd_instrument.batched_uds_sink.synchronous_sends") })
+    assert_equal([0], statistic_values(datagrams, "synchronous_sends"))
+    assert_equal([0], statistic_values(datagrams, "queue_drops"))
   end
 
   private
@@ -207,6 +304,10 @@ class BatchedUdsSinkTest < Minitest::Test
     RUBY
 
     assert_predicate(status, :success?, stderr)
+  end
+
+  def statistic_values(datagrams, name)
+    datagrams.select { |datagram| datagram.name == "statsd_instrument.batched_uds_sink.#{name}" }.map(&:value)
   end
 
   def build_sink(socket_path, buffer_capacity: 50, statistics_interval: 0)

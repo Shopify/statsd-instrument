@@ -66,6 +66,11 @@ module StatsD
         connection.class.name
       end
 
+      # @api private
+      def uds?
+        connection.is_a?(UdsConnection)
+      end
+
       def connection
         thread_store[object_id] ||= @connection
       end
