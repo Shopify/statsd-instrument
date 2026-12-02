@@ -187,7 +187,7 @@ module StatsD
           @buffer_capacity = buffer_capacity
           @buffer = Buffer.new(buffer_capacity)
           @drop_on_overflow = sink.is_a?(Sink) && sink.uds?
-          @drop_mutex = Mutex.new
+          @drop_mutex = Mutex.new if @drop_on_overflow
           @queue_drops = 0
           @pid = Process.pid
           if statistics_interval > 0
@@ -198,13 +198,13 @@ module StatsD
         end
 
         def <<(datagram)
-          if !thread_healthcheck || !@buffer.push_nonblock(datagram)
-            if @drop_on_overflow
-              # Do not turn queue pressure (or shutdown) into caller-side socket work.
+          if !thread_healthcheck
+            send_inline(datagram)
+          elsif !@buffer.push_nonblock(datagram)
+            if @drop_on_overflow && !@buffer.closed?
               record_queue_drop
             else
-              @sink << datagram
-              @statistics&.increment_synchronous_sends
+              send_inline(datagram)
             end
           end
 
@@ -226,7 +226,7 @@ module StatsD
           flush(blocking: false)
         end
 
-        def flush(blocking:)
+        def flush(blocking:, background: false)
           packet = "".b
           next_datagram = nil
           until @buffer.closed? && @buffer.empty? && next_datagram.nil?
@@ -254,7 +254,7 @@ module StatsD
             end
 
             packet_size = packet.bytesize
-            @sink << packet
+            send_packet(packet, background)
             packet.clear
 
             @statistics&.increment_batched_sends(buffer_len, packet_size, batch_len)
@@ -263,6 +263,21 @@ module StatsD
         end
 
         private
+
+        def send_packet(packet, background)
+          # Custom sinks need only implement the single-argument << contract.
+          if background && @drop_on_overflow && !@interrupted && @sink.instance_of?(Sink)
+            return @sink.<<(packet, wait_for_writable: true)
+          end
+
+          @sink << packet
+        end
+
+        def send_inline(datagram)
+          # UDS still uses a nonblocking send when batching is unavailable.
+          @sink << datagram
+          @statistics&.increment_synchronous_sends unless @drop_on_overflow
+        end
 
         def record_queue_drop
           @drop_mutex.synchronize { @queue_drops += 1 }
@@ -278,9 +293,9 @@ module StatsD
           # dispatcher threads to be spawned, which would cause problems.
           # However we can't simply lock here as we might be called from a trap context.
           unless @dispatcher_thread&.alive?
-            # If the main the main thread is dead the VM is shutting down so we won't be able
-            # to spawn a new thread, so we fallback to sending our datagram directly.
-            return false unless Thread.main.alive?
+            # At VM teardown we can't respawn the dispatcher. A closed UDS
+            # buffer also can't accept new work, even if the VM is still running.
+            return false if !Thread.main.alive? || (@drop_on_overflow && @buffer.closed?)
 
             # If the dispatcher thread is dead, it might be because the process was forked.
             # So to avoid sending datagrams twice we clear the buffer.
@@ -301,7 +316,7 @@ module StatsD
         def dispatch
           until @interrupted
             begin
-              flush(blocking: true)
+              flush(blocking: true, background: true)
             rescue => error
               report_error(error)
             end

@@ -2,6 +2,7 @@
 
 require "open3"
 require "test_helper"
+require "open3"
 require "timeout"
 
 module UdsTestHelper
@@ -95,6 +96,7 @@ class UdsSinkTest < Minitest::Test
     connection = sink.connection
     socket = connection.send(:socket)
     socket.expects(:sendmsg_nonblock).returns(:wait_writable).then.raises(Errno::ENOBUFS).twice
+    socket.expects(:wait_writable).never
     sink << "full:1|c"
     sink << "full:2|c"
 
@@ -103,6 +105,28 @@ class UdsSinkTest < Minitest::Test
     socket.unstub(:sendmsg_nonblock)
     sink << "healthy:1|c"
     assert_equal(["healthy:1|c"], read_datagrams(1))
+  end
+
+  def test_bounded_send_drops_once_if_wait_times_out
+    connection = sink.connection
+    socket = connection.send(:socket)
+    socket.expects(:sendmsg_nonblock).returns(:wait_writable).once
+    socket.expects(:wait_writable).with(0.025).returns(nil).once
+
+    connection.send_datagram("timeout:1|c", wait_for_writable: true)
+
+    assert_equal(1, connection.socket_drops)
+  end
+
+  def test_bounded_send_drops_once_if_retry_still_hits_pressure
+    connection = sink.connection
+    socket = connection.send(:socket)
+    socket.expects(:sendmsg_nonblock).raises(Errno::ENOBUFS).then.returns(:wait_writable).twice
+    socket.expects(:wait_writable).with(0.025).returns(socket).once
+
+    connection.send_datagram("still_full:1|c", wait_for_writable: true)
+
+    assert_equal(1, connection.socket_drops)
   end
 
   def test_socket_setup_enobufs_is_retried_without_counting_a_drop
@@ -193,13 +217,13 @@ class BatchedUdsSinkTest < Minitest::Test
     original_send = connection.method(:send_datagram)
     caller = Thread.current
     test = self
-    connection.define_singleton_method(:send_datagram) do |message|
+    connection.define_singleton_method(:send_datagram) do |message, **options|
       test.flunk("overflow must not send on the caller") if Thread.current == caller
       if message == "first:1|c"
         entered << true
         release.pop
       end
-      original_send.call(message)
+      original_send.call(message, **options)
     end
 
     begin
@@ -220,6 +244,61 @@ class BatchedUdsSinkTest < Minitest::Test
     assert_equal([1, 0], statistic_values(datagrams, "queue_drops"))
     assert_equal([0, 0], statistic_values(datagrams, "synchronous_sends"))
     assert_equal(1, batched.queue_drops)
+  end
+
+  def test_background_dispatcher_retries_when_socket_becomes_writable
+    connection = sink.connection
+    socket = connection.send(:socket)
+    sendmsg = socket.method(:sendmsg_nonblock)
+    first_attempt = true
+    socket.define_singleton_method(:sendmsg_nonblock) do |message, exception:|
+      if first_attempt
+        first_attempt = false
+        :wait_writable
+      else
+        sendmsg.call(message, exception: exception)
+      end
+    end
+    socket.expects(:wait_writable).with(0.025).returns(socket).once
+
+    sink << "retried:1|c"
+
+    assert_equal(["retried:1|c"], read_datagrams(1))
+    assert_equal(0, connection.socket_drops)
+    assert_equal(0, sink.queue_drops)
+  end
+
+  def test_send_after_shutdown_bypasses_queue_but_drops_on_socket_pressure
+    sink.shutdown
+    sink << "after_shutdown:1|c"
+    assert_equal(["after_shutdown:1|c"], read_datagrams(1, timeout: 0.1))
+
+    connection = sink.connection
+    socket = connection.send(:socket)
+    socket.expects(:sendmsg_nonblock).with("pressured:1|c", exception: false).returns(:wait_writable).once
+    socket.expects(:wait_writable).never
+    sink << "pressured:1|c"
+
+    assert_equal(0, sink.queue_drops)
+    assert_equal(1, connection.socket_drops)
+    assert_same(socket, connection.send(:socket))
+  end
+
+  def test_normal_process_exit_sends_pending_aggregate
+    env = {
+      "RAILS_ENV" => "production",
+      "STATSD_SOCKET_PATH" => @socket_path,
+      "STATSD_ENABLE_AGGREGATION" => "1",
+      "STATSD_AGGREGATION_INTERVAL" => "60",
+      "STATSD_BUFFER_CAPACITY" => "10",
+    }
+    lib_dir = File.expand_path("../lib", __dir__)
+    _, stderr, status = Open3.capture3(env, RbConfig.ruby, "-I", lib_dir, "-r", "statsd/instrument", "-e", <<~RUBY)
+      2.times { StatsD.increment("pending_aggregate") }
+    RUBY
+
+    assert_predicate(status, :success?, stderr)
+    assert_equal(["pending_aggregate:2|c"], read_datagrams(1, timeout: 0.1))
   end
 
   def test_drop_counters_are_process_local_after_fork

@@ -1,11 +1,15 @@
 # frozen_string_literal: true
 
+require "io/wait"
+
 module StatsD
   module Instrument
     class UdsConnection
       include ConnectionBehavior
 
       DEFAULT_MAX_PACKET_SIZE = 8_192
+      DISPATCHER_WRITABLE_TIMEOUT = 0.025
+      private_constant :DISPATCHER_WRITABLE_TIMEOUT
 
       def initialize(socket_path, max_packet_size: DEFAULT_MAX_PACKET_SIZE)
         if max_packet_size <= 0
@@ -21,18 +25,25 @@ module StatsD
         @drop_mutex = Mutex.new
       end
 
-      def send_datagram(message)
+      def send_datagram(message, wait_for_writable: false)
         sock = socket
-        return unless sock
-
-        begin
-          result = sock.sendmsg_nonblock(message, exception: false)
-          return result unless result == :wait_writable
-
-          record_socket_drop
+        result = begin
+          sock&.sendmsg_nonblock(message, exception: false)
         rescue Errno::ENOBUFS
-          record_socket_drop
+          :wait_writable
         end
+        return result unless result.equal?(:wait_writable)
+
+        if wait_for_writable && sock.wait_writable(DISPATCHER_WRITABLE_TIMEOUT)
+          result = begin
+            sock.sendmsg_nonblock(message, exception: false)
+          rescue Errno::ENOBUFS
+            :wait_writable
+          end
+          return result unless result.equal?(:wait_writable)
+        end
+
+        record_socket_drop
       end
 
       # Datagrams discarded due to socket pressure in this process (best effort in signal traps).
