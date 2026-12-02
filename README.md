@@ -43,8 +43,8 @@ The following environment variables are supported:
 - `STATSD_DEFAULT_TAGS`: A comma-separated list of tags to apply to all metrics.
   (Note: tags are not supported by all implementations.)
 - `STATSD_BUFFER_CAPACITY`: (default: `5000`) The maximum number of metric lines
-  buffered for batching. When the queue is full, UDP falls back to sending on
-  the emitting thread; Unix domain sockets (UDS) drop the new line instead.
+  buffered for batching. When the queue is full, the emitting thread attempts
+  to send the new line directly. For Unix domain sockets (UDS), that send is nonblocking.
   On socket pressure, only the UDS dispatcher can wait for writability (up to
   25 ms per datagram) and retry once, allowing the queue to absorb short bursts.
   Direct sends, explicit flushes, and shutdown drains do not wait for writability.
@@ -63,19 +63,16 @@ The following environment variables are supported:
   `statsd_instrument.batched_uds_sink`, depending on the transport:
 
   - `batched_sends`: The number of batches passed to the sink.
-  - `synchronous_sends`: Metric lines sent inline by the UDP fallback. Does not count direct UDS sends during shutdown.
-  - `queue_drops` (UDS only): Metric lines discarded because the batch queue was full since the last report.
+  - `synchronous_sends`: Metric lines the batcher attempted to send inline, including nonblocking UDS attempts.
   - `avg_buffer_length`: Average queue length at the beginning of a batch.
   - `avg_batched_packet_size`: Average datagram size in bytes.
   - `avg_batch_length`: Average number of metric lines per batch.
 
   The exported statistics use StatsD, so they can also be lost under pressure.
-  For out-of-band monitoring, read the process-local cumulative counters on the client:
-
-  - `client.sink.queue_drops` (batched UDS): Metric **lines** discarded because the batch queue was full.
-  - `client.sink.connection.socket_drops` (batched or unbatched UDS): **Datagrams** dropped due to socket pressure, after any dispatcher retry. This counter is not exported by the batch statistics interval.
-
-  These counters start at zero in forked children and are best effort in signal traps.
+  For out-of-band monitoring, `client.sink.connection.socket_drops` counts UDS
+  **datagrams** dropped due to socket pressure, after any dispatcher retry. It
+  applies to batched and unbatched UDS, starts at zero in forked children, and
+  is best effort in signal traps. It is not exported by the batch statistics interval.
 
 
 ### Experimental aggregation feature

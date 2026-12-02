@@ -66,11 +66,6 @@ module StatsD
         @sink.connection
       end
 
-      # Metric lines dropped at the UDS batch queue, before packet assembly (best effort in signal traps).
-      def queue_drops
-        @dispatcher.queue_drops
-      end
-
       class Buffer < SizedQueue
         def push_nonblock(item)
           push(item, true)
@@ -90,10 +85,8 @@ module StatsD
       end
 
       class DispatcherStats
-        def initialize(interval, type, queue_drops: nil)
-          # The number of times the batched udp sender needed to
-          # send a statsd line synchronously, due to the buffer
-          # being full.
+        def initialize(interval, type)
+          # The number of metric lines the batched sink attempted to send inline.
           @synchronous_sends = 0
           # The number of times we send a batch of statsd lines,
           # of any size.
@@ -108,10 +101,6 @@ module StatsD
           @avg_batch_length = 0
 
           @sync_sends_metric = "statsd_instrument.batched_#{type}_sink.synchronous_sends"
-          @queue_drops = queue_drops
-          @queue_drops_metric = "statsd_instrument.batched_#{type}_sink.queue_drops" if @queue_drops
-          @last_queue_drops = 0
-          @queue_drops_pid = Process.pid if @queue_drops
           @batched_sends_metric = "statsd_instrument.batched_#{type}_sink.batched_sends"
           @avg_buffer_length_metric = "statsd_instrument.batched_#{type}_sink.avg_buffer_length"
           @avg_batched_packet_size_metric = "statsd_instrument.batched_#{type}_sink.avg_batched_packet_size"
@@ -127,14 +116,12 @@ module StatsD
           return if !force && Process.clock_gettime(Process::CLOCK_MONOTONIC) - @since < @interval
 
           synchronous_sends = 0
-          queue_drops = nil
           batched_sends = 0
           avg_buffer_length = 0
           avg_batched_packet_size = 0
           avg_batch_length = 0
           @mutex.synchronize do
             synchronous_sends, @synchronous_sends = @synchronous_sends, synchronous_sends
-            queue_drops = queue_drops_since_last_flush if @queue_drops
             batched_sends, @batched_sends = @batched_sends, batched_sends
             avg_buffer_length, @avg_buffer_length = @avg_buffer_length, avg_buffer_length
             avg_batched_packet_size, @avg_batched_packet_size = @avg_batched_packet_size, avg_batched_packet_size
@@ -143,7 +130,6 @@ module StatsD
           end
 
           StatsD.increment(@sync_sends_metric, synchronous_sends)
-          StatsD.increment(@queue_drops_metric, queue_drops) unless queue_drops.nil?
           StatsD.increment(@batched_sends_metric, batched_sends)
           StatsD.gauge(@avg_buffer_length_metric, avg_buffer_length)
           StatsD.gauge(@avg_batched_packet_size_metric, avg_batched_packet_size)
@@ -162,20 +148,6 @@ module StatsD
             @avg_batch_length += (batch_len - @avg_batch_length) / @batched_sends
           end
         end
-
-        private
-
-        def queue_drops_since_last_flush
-          pid = Process.pid
-          if @queue_drops_pid != pid
-            @queue_drops_pid = pid
-            @last_queue_drops = 0
-          end
-          total = @queue_drops.call
-          delta = total - @last_queue_drops
-          @last_queue_drops = total
-          delta
-        end
       end
 
       class Dispatcher
@@ -186,35 +158,23 @@ module StatsD
           @max_packet_size = max_packet_size
           @buffer_capacity = buffer_capacity
           @buffer = Buffer.new(buffer_capacity)
-          @drop_on_overflow = sink.is_a?(Sink) && sink.uds?
-          @drop_mutex = Mutex.new if @drop_on_overflow
-          @queue_drops = 0
+          @uds = sink.is_a?(Sink) && sink.uds?
           @pid = Process.pid
           if statistics_interval > 0
             type = @sink.connection.type
-            @statistics = DispatcherStats.new(statistics_interval, type, queue_drops: (@drop_on_overflow ? method(:queue_drops) : nil))
+            @statistics = DispatcherStats.new(statistics_interval, type)
           end
           @dispatcher_thread = Thread.new { dispatch }
         end
 
         def <<(datagram)
-          if !thread_healthcheck
-            send_inline(datagram)
-          elsif !@buffer.push_nonblock(datagram)
-            if @drop_on_overflow && !@buffer.closed?
-              record_queue_drop
-            else
-              send_inline(datagram)
-            end
+          if !thread_healthcheck || !@buffer.push_nonblock(datagram)
+            # UDS attempts a nonblocking send even when batching is unavailable.
+            @sink << datagram
+            @statistics&.increment_synchronous_sends
           end
 
           self
-        end
-
-        def queue_drops
-          return 0 unless @drop_on_overflow
-
-          @drop_mutex.synchronize { @pid == Process.pid ? @queue_drops : 0 }
         end
 
         def shutdown(wait = 2)
@@ -266,24 +226,11 @@ module StatsD
 
         def send_packet(packet, background)
           # Custom sinks need only implement the single-argument << contract.
-          if background && @drop_on_overflow && !@interrupted && @sink.instance_of?(Sink)
+          if background && @uds && !@interrupted && @sink.instance_of?(Sink)
             return @sink.<<(packet, wait_for_writable: true)
           end
 
           @sink << packet
-        end
-
-        def send_inline(datagram)
-          # UDS still uses a nonblocking send when batching is unavailable.
-          @sink << datagram
-          @statistics&.increment_synchronous_sends unless @drop_on_overflow
-        end
-
-        def record_queue_drop
-          @drop_mutex.synchronize { @queue_drops += 1 }
-        rescue ThreadError
-          # A signal trap cannot take a mutex. Dropping must still be safe there.
-          nil
         end
 
         NEWLINE = "\n".b.freeze
@@ -295,15 +242,13 @@ module StatsD
           unless @dispatcher_thread&.alive?
             # At VM teardown we can't respawn the dispatcher. A closed UDS
             # buffer also can't accept new work, even if the VM is still running.
-            return false if !Thread.main.alive? || (@drop_on_overflow && @buffer.closed?)
+            return false if !Thread.main.alive? || (@uds && @buffer.closed?)
 
             # If the dispatcher thread is dead, it might be because the process was forked.
             # So to avoid sending datagrams twice we clear the buffer.
             if @pid != Process.pid
               StatsD.logger.info { "[#{self.class.name}] Restarting the dispatcher thread after fork" }
               @buffer.clear
-              # Publish the child PID only after clearing inherited drops.
-              @queue_drops = 0
               @pid = Process.pid
             else
               StatsD.logger.info { "[#{self.class.name}] Restarting the dispatcher thread" }
