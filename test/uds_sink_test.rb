@@ -2,7 +2,6 @@
 
 require "open3"
 require "test_helper"
-require "open3"
 require "timeout"
 
 module UdsTestHelper
