@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "open3"
 require "test_helper"
 
 module UdsTestHelper
@@ -147,6 +148,18 @@ class BatchedUdsSinkTest < Minitest::Test
     assert_empty(datagrams)
   end
 
+  def test_normal_process_exit_sends_pending_aggregate
+    skip("TruffleRuby does not finalize live objects at process exit") if RUBY_ENGINE == "truffleruby"
+
+    run_aggregation_subprocess(flush: false)
+    assert_equal(["pending_aggregate:2|c"], read_datagrams(1, timeout: 0.1))
+  end
+
+  def test_explicit_shutdown_sends_pending_aggregate
+    run_aggregation_subprocess(flush: true)
+    assert_equal(["pending_aggregate:2|c"], read_datagrams(1, timeout: 0.1))
+  end
+
   def test_flush
     buffer_size = 50
     sink = build_sink(@socket_path, buffer_capacity: buffer_size)
@@ -175,6 +188,26 @@ class BatchedUdsSinkTest < Minitest::Test
   end
 
   private
+
+  def run_aggregation_subprocess(flush:)
+    env = {
+      "STATSD_ENV" => "production",
+      "STATSD_SOCKET_PATH" => @socket_path,
+      "STATSD_ENABLE_AGGREGATION" => "1",
+      "STATSD_AGGREGATION_INTERVAL" => "60",
+      "STATSD_BUFFER_CAPACITY" => "10",
+    }
+    lib_dir = File.expand_path("../lib", __dir__)
+    _, stderr, status = Open3.capture3(env, RbConfig.ruby, "-I", lib_dir, "-r", "statsd/instrument", "-e", <<~RUBY)
+      2.times { StatsD.increment("pending_aggregate") }
+      if #{flush}
+        StatsD.singleton_client.force_flush
+        StatsD.singleton_client.sink.shutdown
+      end
+    RUBY
+
+    assert_predicate(status, :success?, stderr)
+  end
 
   def build_sink(socket_path, buffer_capacity: 50, statistics_interval: 0)
     sink = StatsD::Instrument::Sink.for_addr(socket_path)
