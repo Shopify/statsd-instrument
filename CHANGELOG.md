@@ -6,6 +6,8 @@ section below.
 
 ## Unreleased changes
 
+- [#434](https://github.com/Shopify/statsd-instrument/pull/434) - Make Unix datagram sends nonblocking. When the batch queue is full, attempt a nonblocking send on the caller. Under socket pressure, only the background dispatcher waits briefly and retries once before dropping a datagram. Direct sends, including after shutdown, stay nonblocking. Inspect `UdsConnection#socket_drops` locally.
+
 ## Version 4.1.0
 
 - [#430](https://github.com/Shopify/statsd-instrument/pull/430) - Add an opt-in mode that skips the tag sort during aggregation, for StatsD servers that combine metrics with the same

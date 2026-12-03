@@ -34,10 +34,14 @@ module StatsD
         sample_rate == 1.0 || rand < sample_rate
       end
 
-      def <<(datagram)
+      def <<(datagram, wait_for_writable: false)
         retried = false
         begin
-          connection.send_datagram(datagram)
+          if wait_for_writable && !retried
+            connection.send_datagram(datagram, wait_for_writable: true)
+          else
+            connection.send_datagram(datagram)
+          end
         rescue SocketError, IOError, SystemCallError => error
           StatsD.logger.debug do
             "[#{self.class.name}] [#{connection.class.name}] " \
@@ -64,6 +68,11 @@ module StatsD
 
       def connection_type
         connection.class.name
+      end
+
+      # @api private
+      def uds?
+        connection.is_a?(UdsConnection)
       end
 
       def connection

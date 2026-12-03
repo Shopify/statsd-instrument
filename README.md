@@ -42,27 +42,37 @@ The following environment variables are supported:
   overridden in a metric method call.
 - `STATSD_DEFAULT_TAGS`: A comma-separated list of tags to apply to all metrics.
   (Note: tags are not supported by all implementations.)
-- `STATSD_BUFFER_CAPACITY`: (default: `5000`) The maximum amount of events that
-  may be buffered before emitting threads will start to block. Increasing this
-  value may help for application generating spikes of events. However if the
-  application emit events faster than they can be sent, increasing it won't help.
-  If set to `0`, batching will be disabled, and events will be sent in individual
-  UDP packets, which is much slower.
+- `STATSD_BUFFER_CAPACITY`: (default: `5000`) The maximum number of metric lines
+  buffered for batching. When the queue is full, the emitting thread attempts
+  to send the new line directly. For Unix domain sockets (UDS), that send is nonblocking.
+  On socket pressure, only the UDS dispatcher can wait for writability (up to
+  25 ms per datagram) and retry once, allowing the queue to absorb short bursts.
+  Direct sends, explicit flushes, and shutdown drains do not wait for writability.
+  At shutdown or during VM teardown, if batching is unavailable, UDS attempts
+  a direct nonblocking send. Sustained pressure can still drop metrics.
+  Set it to `0` to disable batching and send each line in its own datagram.
 - `STATSD_FLUSH_INTERVAL`: (default: `1`) Deprecated. Setting this to `0` is
   equivalent to setting `STATSD_BUFFER_CAPACITY` to `0`.
 - `STATSD_MAX_PACKET_SIZE`: (default: `1472`) The maximum size of UDP packets.
   If your network is properly configured to handle larger packets you may try
   to increase this value for better performance, but most network can't handle
   larger packets.
-- `STATSD_BATCH_STATISTICS_INTERVAL`: (default: "0") If non-zero, the `BatchedUDPSink`
-  will track and emit statistics on this interval to the default sink for your environment.
-  The current tracked statistics are:
+- `STATSD_BATCH_STATISTICS_INTERVAL`: (default: `0`) If non-zero, `BatchedSink`
+  reports statistics through the default StatsD client while dispatching batches.
+  The metric prefix is `statsd_instrument.batched_udp_sink` or
+  `statsd_instrument.batched_uds_sink`, depending on the transport:
 
-  - `statsd_instrument.batched_udp_sink.batched_sends`: The number of batches sent, of any size.
-  - `statsd_instrument.batched_udp_sink.synchronous_sends`: The number of times the batched udp sender needed to send a statsd line synchronously, due to the buffer being full.
-  - `statsd_instrument.batched_udp_sink.avg_buffer_length`: The average buffer length, measured at the beginning of each batch.
-  - `statsd_instrument.batched_udp_sink.avg_batched_packet_size`: The average per-batch byte size of the packet sent to the underlying UDPSink.
-  - `statsd_instrument.batched_udp_sink.avg_batch_length`: The average number of statsd lines per batch.
+  - `batched_sends`: The number of batches passed to the sink.
+  - `synchronous_sends`: Metric lines the batcher attempted to send inline, including nonblocking UDS attempts.
+  - `avg_buffer_length`: Average queue length at the beginning of a batch.
+  - `avg_batched_packet_size`: Average datagram size in bytes.
+  - `avg_batch_length`: Average number of metric lines per batch.
+
+  The exported statistics use StatsD, so they can also be lost under pressure.
+  For out-of-band monitoring, `client.sink.connection.socket_drops` counts UDS
+  **datagrams** dropped due to socket pressure, after any dispatcher retry. It
+  applies to batched and unbatched UDS, starts at zero in forked children, and
+  is best effort in signal traps. It is not exported by the batch statistics interval.
 
 
 ### Experimental aggregation feature
