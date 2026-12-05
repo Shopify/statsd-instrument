@@ -6,6 +6,8 @@ section below.
 
 ## Unreleased changes
 
+- Declare `logger` as a runtime dependency. It became a bundled gem in Ruby 4.0, so `require "statsd-instrument"` raised `LoadError` in a bundle that didn't already include it.
+
 ## Version 4.2.0
 
 - [#434](https://github.com/Shopify/statsd-instrument/pull/434) - Make Unix datagram sends nonblocking. When the batch queue is full, attempt a nonblocking send on the caller. Under socket pressure, only the background dispatcher waits briefly and retries once before dropping a datagram. Direct sends, including after shutdown, stay nonblocking. Inspect `UdsConnection#socket_drops` locally.
