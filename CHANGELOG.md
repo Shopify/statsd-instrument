@@ -6,6 +6,12 @@ section below.
 
 ## Unreleased changes
 
+## Version 3.12.0
+
+Backport of 4.2.0's Unix datagram change to the 3.x line, for apps whose dependencies still pin `statsd-instrument < 4`.
+
+- [#434](https://github.com/Shopify/statsd-instrument/pull/434) - Make Unix datagram sends nonblocking. When the batch queue is full, attempt a nonblocking send on the caller. Under socket pressure, only the background dispatcher waits briefly and retries once before dropping a datagram. Direct sends, including after shutdown, stay nonblocking. Inspect `UdsConnection#socket_drops` locally.
+
 ## Version 3.11.2
 
 - Widen the `CompiledMetric` tag-combination cache key from 32 to 57 bits, eliminating
