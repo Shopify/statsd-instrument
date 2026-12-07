@@ -6,7 +6,7 @@ section below.
 
 ## Unreleased changes
 
-- [#438](https://github.com/Shopify/statsd-instrument/pull/438) - Package only `lib/`, `.yardopts` and the README, changelog, contributing guide and license. The gem no longer ships its tests, benchmarks, binstubs or CI config.
+- [#438](https://github.com/Shopify/statsd-instrument/pull/438) - Ship only `lib/`, `.yardopts`, and the changelog, contributing guide, license, and README.
 
 ## Version 4.2.1
 
