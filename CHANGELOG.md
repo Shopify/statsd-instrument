@@ -6,6 +6,8 @@ section below.
 
 ## Unreleased changes
 
+## Version 4.2.1
+
 - [#437](https://github.com/Shopify/statsd-instrument/pull/437) - Declare `logger` as a runtime dependency. It became a bundled gem in Ruby 4.0, so `require "statsd-instrument"` raised `LoadError` in a bundle that didn't already include it.
 
 ## Version 4.2.0
