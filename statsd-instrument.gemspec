@@ -15,7 +15,7 @@ Gem::Specification.new do |spec|
   spec.description = %q{A StatsD client for Ruby apps. Provides metaprogramming methods to inject StatsD instrumentation into your code.}
   spec.license = "MIT"
 
-  spec.files = `git ls-files lib CHANGELOG.md LICENSE README.md`.split($/)
+  spec.files = `git ls-files lib .yardopts CHANGELOG.md CONTRIBUTING.md LICENSE README.md`.split($/)
   spec.executables = spec.files.grep(%r{^exe/}) { |f| File.basename(f) }
   spec.require_paths = ["lib"]
 
