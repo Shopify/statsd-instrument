@@ -6,6 +6,8 @@ section below.
 
 ## Unreleased changes
 
+- [#438](https://github.com/Shopify/statsd-instrument/pull/438) - Ship only `lib/`, `.yardopts`, and the changelog, contributing guide, license, and README.
+
 ## Version 4.2.1
 
 - [#437](https://github.com/Shopify/statsd-instrument/pull/437) - Declare `logger` as a runtime dependency. It became a bundled gem in Ruby 4.0, so `require "statsd-instrument"` raised `LoadError` in a bundle that didn't already include it.
