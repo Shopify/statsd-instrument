@@ -86,9 +86,7 @@ module StatsD
 
       class DispatcherStats
         def initialize(interval, type)
-          # The number of times the batched udp sender needed to
-          # send a statsd line synchronously, due to the buffer
-          # being full.
+          # The number of metric lines the batched sink attempted to send inline.
           @synchronous_sends = 0
           # The number of times we send a batch of statsd lines,
           # of any size.
@@ -160,20 +158,19 @@ module StatsD
           @max_packet_size = max_packet_size
           @buffer_capacity = buffer_capacity
           @buffer = Buffer.new(buffer_capacity)
-          @dispatcher_thread = Thread.new { dispatch }
+          @uds = sink.is_a?(Sink) && sink.uds?
           @pid = Process.pid
           if statistics_interval > 0
             type = @sink.connection.type
             @statistics = DispatcherStats.new(statistics_interval, type)
           end
+          @dispatcher_thread = Thread.new { dispatch }
         end
 
         def <<(datagram)
           if !thread_healthcheck || !@buffer.push_nonblock(datagram)
-            # The buffer is full or the thread can't be respawned,
-            # we'll send the datagram synchronously
+            # UDS attempts a nonblocking send even when batching is unavailable.
             @sink << datagram
-
             @statistics&.increment_synchronous_sends
           end
 
@@ -189,7 +186,7 @@ module StatsD
           flush(blocking: false)
         end
 
-        def flush(blocking:)
+        def flush(blocking:, background: false)
           packet = "".b
           next_datagram = nil
           until @buffer.closed? && @buffer.empty? && next_datagram.nil?
@@ -217,7 +214,7 @@ module StatsD
             end
 
             packet_size = packet.bytesize
-            @sink << packet
+            send_packet(packet, background)
             packet.clear
 
             @statistics&.increment_batched_sends(buffer_len, packet_size, batch_len)
@@ -227,6 +224,15 @@ module StatsD
 
         private
 
+        def send_packet(packet, background)
+          # Custom sinks need only implement the single-argument << contract.
+          if background && @uds && !@interrupted && @sink.instance_of?(Sink)
+            return @sink.<<(packet, wait_for_writable: true)
+          end
+
+          @sink << packet
+        end
+
         NEWLINE = "\n".b.freeze
 
         def thread_healthcheck
@@ -234,16 +240,16 @@ module StatsD
           # dispatcher threads to be spawned, which would cause problems.
           # However we can't simply lock here as we might be called from a trap context.
           unless @dispatcher_thread&.alive?
-            # If the main the main thread is dead the VM is shutting down so we won't be able
-            # to spawn a new thread, so we fallback to sending our datagram directly.
-            return false unless Thread.main.alive?
+            # At VM teardown we can't respawn the dispatcher. A closed UDS
+            # buffer also can't accept new work, even if the VM is still running.
+            return false if !Thread.main.alive? || (@uds && @buffer.closed?)
 
             # If the dispatcher thread is dead, it might be because the process was forked.
             # So to avoid sending datagrams twice we clear the buffer.
             if @pid != Process.pid
               StatsD.logger.info { "[#{self.class.name}] Restarting the dispatcher thread after fork" }
-              @pid = Process.pid
               @buffer.clear
+              @pid = Process.pid
             else
               StatsD.logger.info { "[#{self.class.name}] Restarting the dispatcher thread" }
             end
@@ -255,7 +261,7 @@ module StatsD
         def dispatch
           until @interrupted
             begin
-              flush(blocking: true)
+              flush(blocking: true, background: true)
             rescue => error
               report_error(error)
             end

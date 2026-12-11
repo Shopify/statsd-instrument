@@ -2,6 +2,6 @@
 
 module StatsD
   module Instrument
-    VERSION = "4.1.0"
+    VERSION = "4.2.1"
   end
 end

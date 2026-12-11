@@ -6,7 +6,19 @@ section below.
 
 ## Unreleased changes
 
-- Format non-whole Float metric values with 15 significant digits (`"%.15g"`) instead of `Float#to_s`, which is faster for full-precision values like measured durations, especially on Ruby 4.0. Values are the same to within about 1e-15 (relative), but their text changes, e.g. `0.8123456789012345` → `0.812345678901235`, `0.30000000000000004` → `0.3`, and `3.0e-05` → `3e-05`; whole and non-finite Floats are unchanged. Tests that compare `Datagram#value` from `capture_statsd_calls` to an exact Float may need updating.
+- [#431](https://github.com/Shopify/statsd-instrument/pull/431) - Format non-whole Float metric values with 15 significant digits (`"%.15g"`) instead of `Float#to_s`, 
+which is faster for full-precision values like measured durations, especially on Ruby 4.0. Values are the same to within about 1e-15 (relative), but their text changes, 
+e.g. `0.8123456789012345` → `0.812345678901235`, `0.30000000000000004` → `0.3`, and `3.0e-05` → `3e-05`; whole and non-finite Floats are unchanged. 
+Tests that compare `Datagram#value` from `capture_statsd_calls` to an exact Float may need updating.
+- [#438](https://github.com/Shopify/statsd-instrument/pull/438) - Ship only `lib/`, `.yardopts`, and the changelog, contributing guide, license, and README.
+
+## Version 4.2.1
+
+- [#437](https://github.com/Shopify/statsd-instrument/pull/437) - Declare `logger` as a runtime dependency. It became a bundled gem in Ruby 4.0, so `require "statsd-instrument"` raised `LoadError` in a bundle that didn't already include it.
+
+## Version 4.2.0
+
+- [#434](https://github.com/Shopify/statsd-instrument/pull/434) - Make Unix datagram sends nonblocking. When the batch queue is full, attempt a nonblocking send on the caller. Under socket pressure, only the background dispatcher waits briefly and retries once before dropping a datagram. Direct sends, including after shutdown, stay nonblocking. Inspect `UdsConnection#socket_drops` locally.
 
 ## Version 4.1.0
 
